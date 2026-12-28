@@ -103,12 +103,10 @@ python agent_with_learning.py "How should I explore this codebase?"
 
 ### Run the Workspace Agent
 
-First, create a `workspace/` directory with some content and `.context.md` files:
+The repo already includes a sample `workspace/` directory with `.context.md` rule files (global, `expenses/` and `expenses/travel/`). Don't overwrite them: the expense rules define the naming convention and required fields the agent is meant to discover. Just add a directory for reports:
 
 ```bash
-mkdir -p workspace/expenses workspace/reports
-echo "# Global Rules" > workspace/.context.md
-echo "# Expense Rules" > workspace/expenses/.context.md
+mkdir -p workspace/reports
 ```
 
 Then run the agent:
@@ -116,6 +114,7 @@ Then run the agent:
 ```bash
 python workspace_agent.py "What directories are available?"
 python workspace_agent.py "What are the rules for expenses?"
+python workspace_agent.py "Create an expense for my 200 dollar dinner at Fancy Restaurant for client entertainment"
 ```
 
 ## Architecture

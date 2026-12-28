@@ -148,6 +148,14 @@ Be thorough but concise.""",
                 response = await llm.chat(messages, tools)
 
                 if response.tool_calls:
+                    # Record the LLM's turn exactly as it happened: any text
+                    # plus the real tool calls (names, arguments, ids)
+                    messages.append(Message(
+                        role="assistant",
+                        content=response.content or "",
+                        tool_calls=response.tool_calls,
+                    ))
+
                     # ACT: Execute each tool call
                     for tool_call in response.tool_calls:
                         print(f"Calling: {tool_call.name}({tool_call.arguments})")
@@ -167,14 +175,12 @@ Be thorough but concise.""",
                         error_note = " (error)" if is_error else ""
                         print(f"Result{error_note}: {preview}{suffix}")
 
-                        # Add the interaction to conversation history
+                        # Add the result to conversation history, linked to its call
                         messages.append(Message(
-                            role="assistant",
-                            content=f"I'll use the {tool_call.name} tool.",
-                        ))
-                        messages.append(Message(
-                            role="user",
-                            content=f"Tool result:\n{result_text}",
+                            role="tool",
+                            content=result_text,
+                            tool_call_id=tool_call.id,
+                            tool_name=tool_call.name,
                         ))
                 else:
                     # FINISH: No tool call means the LLM is done

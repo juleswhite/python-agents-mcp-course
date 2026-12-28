@@ -7,6 +7,7 @@ Supports OpenAI, Anthropic (Claude), and Google (Gemini).
 
 import os
 import json
+import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -17,10 +18,31 @@ import httpx
 # === Types ===
 
 @dataclass
+class ToolCall:
+    """A tool call made by the LLM."""
+    name: str
+    arguments: dict[str, Any]
+    # Links a tool result back to the call that produced it
+    id: str = field(default_factory=lambda: f"call_{uuid.uuid4().hex[:12]}")
+    # Gemini 3 models return a "thoughtSignature" with function calls that
+    # must be sent back unchanged in the conversation history
+    thought_signature: str | None = None
+
+
+@dataclass
 class Message:
-    """A message in the conversation."""
-    role: Literal["user", "assistant", "system"]
-    content: str
+    """
+    A message in the conversation.
+
+    - "system" / "user": plain text in `content`
+    - "assistant": optional text in `content`, plus any `tool_calls` it made
+    - "tool": the result of one tool call, in `content`, linked by `tool_call_id`
+    """
+    role: Literal["user", "assistant", "system", "tool"]
+    content: str = ""
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    tool_call_id: str | None = None
+    tool_name: str | None = None
 
 
 @dataclass
@@ -29,13 +51,6 @@ class Tool:
     name: str
     description: str
     input_schema: dict[str, Any]
-
-
-@dataclass
-class ToolCall:
-    """A tool call made by the LLM."""
-    name: str
-    arguments: dict[str, Any]
 
 
 @dataclass
@@ -63,14 +78,48 @@ class AnthropicProvider(LLMProvider):
         self.api_key = api_key
         self.model = model
 
+    @staticmethod
+    def _to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
+        """Convert our messages to Anthropic's format (tool_use / tool_result blocks)."""
+        result: list[dict[str, Any]] = []
+        for m in messages:
+            if m.role == "system":
+                continue
+            if m.role == "assistant":
+                blocks: list[dict[str, Any]] = []
+                if m.content:
+                    blocks.append({"type": "text", "text": m.content})
+                for tc in m.tool_calls:
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": tc.arguments,
+                    })
+                result.append({"role": "assistant", "content": blocks})
+            elif m.role == "tool":
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id,
+                    "content": m.content,
+                }
+                # All results for one assistant turn go in a single user message
+                prev = result[-1] if result else None
+                if prev and prev["role"] == "user" and isinstance(prev["content"], list):
+                    prev["content"].append(block)
+                else:
+                    result.append({"role": "user", "content": [block]})
+            else:
+                result.append({"role": "user", "content": m.content})
+        return result
+
     async def chat(self, messages: list[Message], tools: list[Tool] | None = None) -> LLMResponse:
         system_message = next((m for m in messages if m.role == "system"), None)
-        other_messages = [m for m in messages if m.role != "system"]
 
         body: dict[str, Any] = {
             "model": self.model,
             "max_tokens": 4096,
-            "messages": [{"role": m.role, "content": m.content} for m in other_messages],
+            "messages": self._to_anthropic_messages(messages),
         }
 
         if system_message:
@@ -103,18 +152,20 @@ class AnthropicProvider(LLMProvider):
 
             data = response.json()
 
-        content: str | None = None
+        text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
 
         for block in data["content"]:
             if block["type"] == "text":
-                content = block["text"]
+                text_parts.append(block["text"])
             elif block["type"] == "tool_use":
                 tool_calls.append(ToolCall(
                     name=block["name"],
                     arguments=block["input"],
+                    id=block["id"],
                 ))
 
+        content = "\n".join(text_parts) if text_parts else None
         return LLMResponse(content=content, tool_calls=tool_calls)
 
 
@@ -125,10 +176,41 @@ class OpenAIProvider(LLMProvider):
         self.api_key = api_key
         self.model = model
 
+    @staticmethod
+    def _to_openai_messages(messages: list[Message]) -> list[dict[str, Any]]:
+        """Convert our messages to OpenAI's format (tool_calls / role "tool")."""
+        result: list[dict[str, Any]] = []
+        for m in messages:
+            if m.role == "assistant" and m.tool_calls:
+                result.append({
+                    "role": "assistant",
+                    "content": m.content or None,
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments),
+                            },
+                        }
+                        for tc in m.tool_calls
+                    ],
+                })
+            elif m.role == "tool":
+                result.append({
+                    "role": "tool",
+                    "tool_call_id": m.tool_call_id,
+                    "content": m.content,
+                })
+            else:
+                result.append({"role": m.role, "content": m.content})
+        return result
+
     async def chat(self, messages: list[Message], tools: list[Tool] | None = None) -> LLMResponse:
         body: dict[str, Any] = {
             "model": self.model,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "messages": self._to_openai_messages(messages),
         }
 
         if tools:
@@ -169,6 +251,7 @@ class OpenAIProvider(LLMProvider):
                 tool_calls.append(ToolCall(
                     name=tc["function"]["name"],
                     arguments=json.loads(tc["function"]["arguments"]),
+                    id=tc["id"],
                 ))
 
         return LLMResponse(
@@ -184,16 +267,46 @@ class GeminiProvider(LLMProvider):
         self.api_key = api_key
         self.model = model
 
+    @staticmethod
+    def _to_gemini_contents(messages: list[Message]) -> list[dict[str, Any]]:
+        """Convert our messages to Gemini's format (functionCall / functionResponse parts)."""
+        contents: list[dict[str, Any]] = []
+        for m in messages:
+            if m.role == "system":
+                continue
+            if m.role == "assistant":
+                parts: list[dict[str, Any]] = []
+                if m.content:
+                    parts.append({"text": m.content})
+                for tc in m.tool_calls:
+                    part: dict[str, Any] = {
+                        "functionCall": {"name": tc.name, "args": tc.arguments},
+                    }
+                    if tc.thought_signature:
+                        part["thoughtSignature"] = tc.thought_signature
+                    parts.append(part)
+                contents.append({"role": "model", "parts": parts})
+            elif m.role == "tool":
+                part = {
+                    "functionResponse": {
+                        "name": m.tool_name,
+                        "response": {"result": m.content},
+                    },
+                }
+                # All responses for one model turn go in a single user turn
+                prev = contents[-1] if contents else None
+                if prev and prev["role"] == "user" and "functionResponse" in prev["parts"][0]:
+                    prev["parts"].append(part)
+                else:
+                    contents.append({"role": "user", "parts": [part]})
+            else:
+                contents.append({"role": "user", "parts": [{"text": m.content}]})
+        return contents
+
     async def chat(self, messages: list[Message], tools: list[Tool] | None = None) -> LLMResponse:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.api_key}"
 
-        contents = [
-            {
-                "role": "model" if m.role == "assistant" else "user",
-                "parts": [{"text": m.content}],
-            }
-            for m in messages if m.role != "system"
-        ]
+        contents = self._to_gemini_contents(messages)
 
         system_instruction = next((m for m in messages if m.role == "system"), None)
 
@@ -232,18 +345,20 @@ class GeminiProvider(LLMProvider):
         candidate = data["candidates"][0]
         parts = candidate["content"]["parts"]
 
-        content: str | None = None
+        text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
 
         for part in parts:
             if "text" in part:
-                content = part["text"]
+                text_parts.append(part["text"])
             elif "functionCall" in part:
                 tool_calls.append(ToolCall(
                     name=part["functionCall"]["name"],
                     arguments=part["functionCall"].get("args", {}),
+                    thought_signature=part.get("thoughtSignature"),
                 ))
 
+        content = "\n".join(text_parts) if text_parts else None
         return LLMResponse(content=content, tool_calls=tool_calls)
 
 
